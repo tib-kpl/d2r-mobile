@@ -58,6 +58,23 @@ CUTS = {'db0507f36b84200ac05f75d76ed5026f': [
     (0x8524c4, '0808a2d2', '0800a4d2', '显存分配器初始化配置：mov x8,#0x10400000（260 MB）→ mov x8,#0x20000000（512 MB），随后 movk #0xa0,lsl48 与 str [sp,#0x238] 不变；'
      '原预算下内部分辨率 > 约 345 万像素时（2736x1260 过、2864x1240 崩）渲染目标放不下，main+0x174b018 返回空、main+0x17417a4 读空崩溃；'
      '只是显存预算，不进游戏逻辑：cvd5 逐拍对拍在 1600x900 与 2868x1320 两档均一致'),
+    # 换图后的资源作业在 0x1450294 读崩。编号 0xb20 对应第 5 页的 0x120 号槽，空页指针被加上 0x900 后解引用。
+    # 0x13282bc–0x13282c8 更新 +0x1b0 的页数并向 +0x1a0 的表写入新页。查找时先核页号，再检查表、页、槽与向量地址。
+    # 缺失时写入与原无效编号相同的零向量。成功和缺失都走原来的缓存编号更新（0x14502cc）和逐项输出（0x1450250）。
+    # After an area change, a resource job faulted at 0x1450294. ID 0xb20 addresses page 5, slot 0x120, and a null page was dereferenced at offset 0x900.
+    # 0x13282bc–0x13282c8 updates the page count at +0x1b0 and inserts the page into the table at +0x1a0. Check the page index, table, page, slot, and vector pointer.
+    # A missing entry uses the same zero vector as the original invalid ID. Both paths reuse the cached-ID update at 0x14502cc and the per-entry write at 0x1450250.
+    (0x145027c,
+     '11d140f9f0fd46d3105a7d92306a70f8ee2140920e0e0e8bd00140f91f0200f1ee038e9ace0140f9'
+     'ce010c8bce2540f9ce010d8bc00140bdd01100910092400dd1210091ce3100912082404dc091404d',
+     struct.pack('<20I',
+         0x53097df0, 0xb941b111, 0x6b11021f, 0x54000202,  # 页号 = ID >> 9，小于页数 | page = ID >> 9, page < count
+         0xf940d111, 0xb40001d1, 0xf8707a30, 0xb4000190,  # 表和页 | table and page
+         0x924021ee, 0xf86e7a0e, 0xb400012e,              # 槽 = page[ID & 0x1ff] | entry = page[ID & 0x1ff]
+         0x8b0c01ce, 0xf94025ce, 0xb40000ce,              # 该字段的向量数组 | vector array for this field
+         0x8b0d01ce, 0xfd4001c0, 0x910021ce, 0x4d4081c0,  # 按原偏移读 xyz | read xyz at the original offset
+         0x14000002, 0x6f00e400,                          # 读成功时跳过补零 | success skips the zero-vector fallback
+     ).hex(), '换图资源作业：缺失的索引条目按零向量输出，正常条目照常读取', '仅宿主'),
     (0x1979bc, 'e8a79f1a', 'e8d79f1a', '离线放行窗口：读存档设置键（0x1d53e80 处字串）的上次在线时刻，'
      '「当前时刻 − 上次在线 < 0x0009356907420000 ns（= 30 天）」置位 [x20+0x2c]；lt→gt'),
     (0x5b14dc, 'e8a79f1a', 'e8d79f1a', '调 0xddab50（缓冲区 [x10+0x138]+x25、剩余长度、回调 0x527d50、表 0x209cdb8、9 项）返回值 <1 置位，'
@@ -148,6 +165,26 @@ CUTS = {'db0507f36b84200ac05f75d76ed5026f': [
     # → svc #0x8a (player) / #0x8b (corpse): the host forwards the call as is; when the run is entered in town it instead picks the point by "waypoint cell 13 + a fixed safe distance", and the player, corpse and mercenary are placed in one go by the original game (the player is no longer moved by a level change on tick 2, and the corpse no longer stays at the original spawn point) (dm_townwp.c svc_join_spawn)
     (0x5d8040, 'a005fe97', '411100d4', '玩家进局取出生点调用点 bl 0x5596c0 → svc #0x8a：宿主原样代调，进局在城镇时出生点换成小站旁（hle.h SVC_HOST_JOIN_SPAWN）', '仅宿主'),
     (0x5d8400, 'b004fe97', '611100d4', '进局给尸体取落点调用点 bl 0x5596c0 → svc #0x8b：同上，尸体与人取同一个点（hle.h SVC_HOST_JOIN_CORPSE）', '仅宿主'),
+    # 远处房间（仅宿主，dm_world.c）：越肩 / 第一人称镜头开着时，镜头看得见的远处房间连同里面的怪由宿主加进服务端「谁看得见这间房」的客户端表。
+    # 客户端换房间（0x5db940 一带）加相邻房间 bl 0x633100(G, 房间, 客户端) → svc #0x91：我们已加过的房间不再加，交给游戏并叫醒怪；
+    # 同一函数改地图状态 bl 0x52daf0(数据版本, 旧, 新) → svc #0x92：记下客户端，换幕前按原版撤掉我们加的房间；
+    # 客户端离局改地图状态的两处 bl 0x52daf0 → svc #0x93：从我们加的房间表里摘掉客户端（不发包），客户端释放后不留野指针。四处宿主都原样代调
+    # Far rooms (host only, dm_world.c): with the over-the-shoulder / first-person camera on, the host adds far rooms the camera can see, monsters included,
+    # to the server's per-room list of clients that see the room. The client room change (around 0x5db940) adds neighbour rooms with
+    # bl 0x633100(G, room, client) -> svc #0x91: a room we already added is not added again, it is handed to the game and its monsters are woken;
+    # the same function updates the map status with bl 0x52daf0(data version, old, new) -> svc #0x92: records the client and, before an act change,
+    # removes our rooms the original way; the two bl 0x52daf0 when a client leaves the game -> svc #0x93: the client is taken off our rooms' lists
+    # (no packets), so no stale pointer is left once it is freed. The host forwards all four calls unchanged
+    (0x5dbaa0, '985d0194', '211200d4', '客户端换房间加相邻房间调用点 bl 0x633100 → svc #0x91：宿主原样代调；我们已加过的远处房间改为交给游戏、叫醒怪（hle.h SVC_HOST_WIDE_ADD）', '仅宿主'),
+    (0x5db9d4, '4748fd97', '411200d4', '客户端换房间改地图状态调用点 bl 0x52daf0 → svc #0x92：宿主原样代调；记下客户端，换幕前撤掉远处房间（hle.h SVC_HOST_WIDE_ROOM）', '仅宿主'),
+    (0x5db044, 'ab4afd97', '611200d4', '客户端离局改地图状态调用点 bl 0x52daf0 → svc #0x93：宿主原样代调；先从远处房间表里摘掉客户端（hle.h SVC_HOST_WIDE_LEAVE）', '仅宿主'),
+    (0x5db0a4, '934afd97', '611200d4', '同上，人物没有房间时的那一处 bl 0x52daf0 → svc #0x93（hle.h SVC_HOST_WIDE_LEAVE）', '仅宿主'),
+    # 远处房间的单位变化（仅宿主）：每拍给每个客户端发相邻房间里单位的变化 bl 0x632cd0(G, 房间, 客户端) → svc #0x94：宿主原样代调，再对我们持有的远处房间发一遍，
+    # 远处的怪被打、死掉、掉东西客户端也看得到（不然走近了还站着）
+    # Unit changes in far rooms (host only): the per-tick call that sends each client the unit changes in its neighbour rooms, bl 0x632cd0(G, room, client)
+    # -> svc #0x94: the host forwards it as is, then runs the same pass over the far rooms we hold, so far monsters being hit, dying or dropping items show
+    # up on the client (otherwise a dead one would still be standing when you get close)
+    (0x5db584, 'd35d0194', '811200d4', '每拍发相邻房间单位变化调用点 bl 0x632cd0 → svc #0x94：宿主原样代调后对远处房间再发一遍（hle.h SVC_HOST_WIDE_UPDATE）', '仅宿主'),
     (0x11f0914, '77100094', '811000d4', '段读取 0x11f07d0 逐块解码 bl 0x11f4af0(ctx, 块, 长度) → svc #0x84：同上（hle.h SVC_HOST_GRANNY_B）', '仅宿主'),
 ]}
 # ---- 已登记观测门：{NSO 构建号: [(偏移, 编号, 原指令字, 理由)]}。编号与宿主 hle.h 的 OBS_* 一致；
@@ -999,6 +1036,41 @@ if RULE_RUN:
         cbz(a,a+16,8,True), 0x51000849, cbz(a+8,a+16,9,True),
         0x52800062, 0x51000849, B(a+20,0x6c6584)],
         'touch-run-v4：原通用合法移动仅player0请求Walk2规范为Run3，非player与其它请求保原，w8/原资格不改')
+
+# effect.age_pCtxI 从 ParticleContextI +0x18 取 float 数组，+0x20 是元素数，+0x24 是容量（见 0x12d3440–0x12d34cc）。
+# 换图后多个线程在 0x144f43c 用浮点形态的值（如 0x3eb2580f）当索引。两条读取路径都核对元素数，缺失时写年龄 0。
+# effect.age_pCtxI reads floats at ParticleContextI +0x18. +0x20 is the element count and +0x24 is the capacity (see 0x12d3440–0x12d34cc).
+# After an area change, several threads used float-shaped values such as 0x3eb2580f as indices at 0x144f43c. Bound both reads and output age zero for a missing entry.
+if BUILD_ID == 'db0507f36b84200ac05f75d76ed5026f':
+    def effect_age_cut(off, old, new, why):
+        assert struct.unpack_from('<I', IMG, off)[0] == old, f'effect.age 剪口原字节不符 {off:#x}'
+        struct.pack_into('<I', IMG, off, new)
+        cuts.append((off, struct.pack('<I', old).hex(), struct.pack('<I', new).hex(), why, '仅宿主'))
+
+    # 逐项路径：每个索引独立核对，原写回与循环继续推进。 | Per-lane path: check each index and reuse the original store and loop.
+    start = here()
+    emit(0x6b11021f)  # cmp w16, w17
+    emit(0x54000082)  # b.hs missing
+    emit(0xb400006c)  # cbz x12, missing
+    emit(0xbc707981)  # ldr s1, [x12, x16, lsl #2]
+    emit(B(here(), 0x144f440))
+    emit(0x1e2703e1)  # missing: fmov s1, wzr
+    emit(B(here(), 0x144f448))
+    effect_age_cut(0x144f418, 0xf9400dac, LDP(12, 17, 13, 0x18), 'effect.age 逐项读取：同时加载元素数')
+    effect_age_cut(0x144f43c, 0xbc707981, B(0x144f43c, start), 'effect.age 逐项读取：越界或缺失输出 0')
+
+    # 常量路径：失效时用原来的填充循环写零。 | Constant path: use the original fill loop to write zero for an invalid index.
+    start = here()
+    emit(0x6b09021f)  # cmp w16, w9
+    emit(0x54000082)  # b.hs missing
+    emit(0xb4000071)  # cbz x17, missing
+    emit(0xbc707a20)  # ldr s0, [x17, x16, lsl #2]
+    emit(B(here(), 0x144f2fc))
+    emit(0x1e2703e0)  # missing: fmov s0, wzr
+    emit(ADDR(9, 8, 15))  # x9 = 输出末尾 | end of output
+    emit(B(here(), 0x144f4f0))
+    effect_age_cut(0x144f2dc, 0xf9400d11, LDP(17, 9, 8, 0x18), 'effect.age 常量读取：同时加载元素数')
+    effect_age_cut(0x144f2f8, 0xbc707a20, B(0x144f2f8, start), 'effect.age 常量读取：越界或缺失填零')
 
 os.makedirs(outdir, exist_ok=True)
 P = lambda ext: os.path.join(outdir, f'{NAME}.{ext}')

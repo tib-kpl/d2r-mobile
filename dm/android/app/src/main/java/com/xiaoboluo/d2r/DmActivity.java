@@ -23,6 +23,7 @@ import android.text.SpanWatcher;
 import android.text.Spannable;
 import android.text.Spanned;
 import android.text.TextWatcher;
+import android.text.format.Formatter;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.inputmethod.BaseInputConnection;
@@ -247,6 +248,40 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         } catch (IOException | IllegalArgumentException | SecurityException e) { showFolderScreen(getString(R.string.dmAndroidFolderUnsupported)); }
     }
 
+    // 应用文件夹（Android/data/<包名>/files）所在的卷：getExternalFilesDirs 的 0 号是内部存储，其余是 SD 卡 / U 盘；默认内部
+    // The volume of the app folder (Android/data/<package>/files): index 0 of getExternalFilesDirs is the internal storage, the others are SD / USB; internal by default
+    private File appVolume() {
+        String saved = getPreferences(MODE_PRIVATE).getString("app_volume", null);
+        File[] dirs = getExternalFilesDirs(null);
+        if (saved != null && dirs != null) for (File dir : dirs) {
+            if (dir != null && dir.getAbsolutePath().equals(saved) && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(dir))) return dir;
+        }
+        return getExternalFilesDir(null);
+    }
+
+    // 列出已挂载的卷与剩余空间，选中后把游戏文件夹指向该卷的应用文件夹（玩家把游戏文件复制进去）
+    // List the mounted volumes with their free space; the chosen one becomes the game folder (the player copies the game files into it)
+    private void pickAppVolume() {
+        File[] dirs = getExternalFilesDirs(null);
+        List<File> volumes = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        for (int i = 0; dirs != null && i < dirs.length; i++) {
+            File dir = dirs[i];
+            if (dir == null || !Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(dir)) || (!dir.isDirectory() && !dir.mkdirs())) continue;
+            volumes.add(dir);
+            labels.add(getString(i == 0 ? R.string.dmAndroidStorageInternal : R.string.dmAndroidStorageSd, Formatter.formatFileSize(this, dir.getUsableSpace())));
+        }
+        if (volumes.isEmpty()) { showStartError(getString(R.string.dmAndroidStorage)); return; }
+        new AlertDialog.Builder(this).setTitle(R.string.dmAndroidStorageTitle).setItems(labels.toArray(new String[0]), (dialog, which) -> {
+            String uri = getPreferences(MODE_PRIVATE).getString("game_tree_uri", null);
+            if (uri != null) try { getContentResolver().releasePersistableUriPermission(Uri.parse(uri), Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (SecurityException ignored) { }
+            getPreferences(MODE_PRIVATE).edit().putString("app_volume", volumes.get(which).getAbsolutePath())
+                .putString("game_folder", volumes.get(which).getAbsolutePath()).remove("game_tree_uri").apply();
+            folderPendingRestart = libraryLoaded;
+            showFolderScreen(getString(folderPendingRestart ? R.string.dmAndroidFolderRestart : R.string.dmAndroidStorageChosen));
+        }).setNegativeButton(R.string.dmCancel, null).show();
+    }
+
     private void showFolderScreen(String message) {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL); panel.setPadding(64, 48, 64, 48);
@@ -254,6 +289,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         String selected = getPreferences(MODE_PRIVATE).getString("game_folder", null);
         if (selected != null) { TextView path = new TextView(this); path.setText(getString(R.string.dmAndroidSelectedFolder, selected)); path.setTextIsSelectable(true); panel.addView(path); }
         Button choose = new Button(this); choose.setText(R.string.dmAndroidChooseFolder); choose.setOnClickListener(v -> pickGameFolder()); panel.addView(choose);
+        Button storage = new Button(this); storage.setText(R.string.dmAndroidChooseStorage); storage.setOnClickListener(v -> pickAppVolume()); panel.addView(storage);
         if (selected != null) {
             Button forget = new Button(this); forget.setText(R.string.dmAndroidForgetFolder);
             forget.setOnClickListener(v -> {
@@ -323,7 +359,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         if (selected == null) { showFolderScreen(getString(R.string.dmAndroidChooseFolderHint)); return; }
         File chosen = new File(selected), dataFolder = GamePaths.dataDirectory(chosen);
         if (dataFolder == null) { showFolderScreen(getString(R.string.dmAndroidFolderInvalid)); return; }
-        File external = getExternalFilesDir(null);
+        File external = appVolume();
         File runtime = GamePaths.runtimeDirectory(chosen, new File(getFilesDir(), "dm"), external == null ? null : new File(external, "dm"));
         if (runtime == null) { showFolderScreen(getString(R.string.dmAndroidPreparedPackRequired)); return; }
         String info = readText(new File(runtime, "pack_info.txt"));
@@ -365,7 +401,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             touchOverlay.requestApplyInsets();
         }
         if (!view.getHolder().getSurface().isValid() || view.getWidth() <= 0 || view.getHeight() <= 0) return;
-        File ext = getExternalFilesDir(null);
+        File ext = appVolume();
         if (ext == null) { showStartError(getString(R.string.dmAndroidStorage)); return; }
         nativeSurface(view.getHolder().getSurface(), view.getWidth(), view.getHeight());
         updateRefresh();
